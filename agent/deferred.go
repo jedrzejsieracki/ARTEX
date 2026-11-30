@@ -13,20 +13,19 @@ import (
 // deferredSystem builds an agent's system-prompt segments and cache boundary from
 // its DeferredInfo. When globally-available MCP tools are present, their names + a
 // "prefer core tools" instruction render into a <available-deferred-tools> block
-// placed as the LAST system-prompt segment, with DynamicBoundary set so the whole
-// (session-fixed) system prompt — including the block — is cached (design doc
-// §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
-// skill loads. Returns a single plain segment + boundary 0 when there is no global
-// block to add.
+// placed as the LAST system-prompt segment (design doc §2.1 / C1). Skill-gated MCP
+// names are NOT in this block; they surface when their skill loads.
+//
+// The boundary is always len(system), so the whole (session-fixed) system prompt
+// gets a cache breakpoint, with or without the block; a boundary of 0 would send
+// it with none.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance + def.SkillIndex
-	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
-	if block == "" {
-		return []string{sysText}, 0
+	system = []string{sysText}
+	if block := actool.RenderDeferredToolsBlock(def.GlobalNames); block != "" {
+		system = append(system, block)
 	}
-	system = []string{sysText, block}
-	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)
-	return system, boundary
+	return system, len(system) // b >= len → whole system prompt cached (SDK guard)
 }
 
 // skillIndexMax bounds the names-only skill index. Skills are meant to be few and
