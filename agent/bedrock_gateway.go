@@ -121,6 +121,15 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 	}
 	delete(body, "stream")
 	delete(body, "model")
+	// The legacy InvokeModel integration rejects automatic caching (top-level
+	// cache_control) and takes explicit breakpoints only, which every version
+	// accepts. Move the breakpoint to where automatic caching would put it.
+	if cc, ok := body["cache_control"]; ok {
+		delete(body, "cache_control")
+		if msgs, ok := markLastCacheableBlock(body, cc); ok {
+			body["messages"] = msgs
+		}
+	}
 	body["anthropic_version"] = json.RawMessage(`"bedrock-2023-05-31"`)
 	raw, err = json.Marshal(body)
 	if err != nil {
@@ -292,6 +301,102 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 	copy.Header.Del("Content-Length")
 	copy.ContentLength = -1
 	return &copy, nil
+}
+
+// cacheableBlockTypes are the content blocks that can carry a cache breakpoint;
+// thinking blocks cannot.
+var cacheableBlockTypes = map[string]bool{"text": true, "image": true, "document": true, "tool_use": true, "tool_result": true}
+
+// maxCacheBreakpoints is the API's limit on cache_control markers per request.
+const maxCacheBreakpoints = 4
+
+// markLastCacheableBlock puts cc on the last cacheable block of the last
+// message, the place automatic caching would pick, walking back past blocks
+// that cannot carry it. A string content becomes one text block. It reports
+// false, leaving the messages unchanged, when no block qualifies, when that
+// block already has a breakpoint, or when body (without its top-level marker)
+// already uses every breakpoint slot. Map round-trips sort keys, which leaves
+// the rendered prompt and so the cached prefix unchanged.
+func markLastCacheableBlock(body map[string]json.RawMessage, cc json.RawMessage) (json.RawMessage, bool) {
+	if countCacheBreakpoints(body) >= maxCacheBreakpoints {
+		return nil, false
+	}
+	var msgs []map[string]json.RawMessage
+	if json.Unmarshal(body["messages"], &msgs) != nil || len(msgs) == 0 {
+		return nil, false
+	}
+	last := msgs[len(msgs)-1]
+	var blocks []map[string]json.RawMessage
+	var text string
+	if json.Unmarshal(last["content"], &text) == nil {
+		quoted, _ := json.Marshal(text)
+		blocks = []map[string]json.RawMessage{{"type": json.RawMessage(`"text"`), "text": quoted}}
+	} else if json.Unmarshal(last["content"], &blocks) != nil {
+		return nil, false
+	}
+	for i := len(blocks) - 1; i >= 0; i-- {
+		var typ string
+		_ = json.Unmarshal(blocks[i]["type"], &typ)
+		if !cacheableBlockTypes[typ] {
+			continue
+		}
+		if _, marked := blocks[i]["cache_control"]; marked {
+			return nil, false
+		}
+		blocks[i]["cache_control"] = cc
+		content, err := json.Marshal(blocks)
+		if err != nil {
+			return nil, false
+		}
+		last["content"] = content
+		out, err := json.Marshal(msgs)
+		if err != nil {
+			return nil, false
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// countCacheBreakpoints counts the cache_control markers in the places the API
+// reads them: tool definitions, system blocks, message content blocks and the
+// blocks nested in a tool_result. A key of that name inside tool input or a
+// schema is data, not a breakpoint, and is not counted.
+func countCacheBreakpoints(body map[string]json.RawMessage) int {
+	n := 0
+	countBlocks := func(raw json.RawMessage) {
+		var blocks []map[string]json.RawMessage
+		if json.Unmarshal(raw, &blocks) != nil {
+			return // a string content or system has no blocks to mark
+		}
+		for _, b := range blocks {
+			if _, ok := b["cache_control"]; ok {
+				n++
+			}
+			var typ string
+			if json.Unmarshal(b["type"], &typ) == nil && typ == "tool_result" {
+				var inner []map[string]json.RawMessage
+				if json.Unmarshal(b["content"], &inner) == nil {
+					for _, ib := range inner {
+						if _, ok := ib["cache_control"]; ok {
+							n++
+						}
+					}
+				}
+			}
+		}
+	}
+	countBlocks(body["tools"])
+	countBlocks(body["system"])
+	var msgs []struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(body["messages"], &msgs) == nil {
+		for _, m := range msgs {
+			countBlocks(m.Content)
+		}
+	}
+	return n
 }
 
 func jsonResponse(resp *http.Response, body []byte) *http.Response {
