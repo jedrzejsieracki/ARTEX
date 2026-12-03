@@ -47,6 +47,9 @@ func TestBedrockGatewayCompleteAndStream(t *testing.T) {
 		if string(body["anthropic_version"]) != `"bedrock-2023-05-31"` {
 			t.Errorf("version = %s", body["anthropic_version"])
 		}
+		if _, ok := body["cache_control"]; ok {
+			t.Error("top-level cache_control remained in body")
+		}
 		if !strings.Contains(r.URL.Path, "response-stream") {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"type":"message","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
@@ -195,6 +198,106 @@ func TestBedrockGatewayDoesNotFollowRedirectWithToken(t *testing.T) {
 	_, _, _, err = p.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hello")}})
 	if err == nil || redirected.Load() {
 		t.Fatal("redirect followed or treated as success")
+	}
+}
+
+// sendThroughGateway posts body through the gateway transport directly (so the
+// test does not depend on what the Norma version in go.mod sends) and returns
+// the body the InvokeModel endpoint received.
+func sendThroughGateway(t *testing.T, body string) map[string]json.RawMessage {
+	t.Helper()
+	var got map[string]json.RawMessage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"message","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}`))
+	}))
+	defer server.Close()
+	tr := &bedrockGatewayTransport{base: http.DefaultTransport, baseURL: server.URL, token: "synthetic-token", model: "test.model"}
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return got
+}
+
+// The legacy InvokeModel integration rejects the top-level automatic-caching
+// field but takes explicit breakpoints, so the gateway moves the breakpoint
+// onto the last cacheable block of the last message and keeps the system one.
+func TestBedrockGatewayMovesTopLevelCacheControl(t *testing.T) {
+	const sys = `"system":[{"type":"text","text":"SYS","cache_control":{"type":"ephemeral"}}]`
+	const mark = `"cache_control":{"type":"ephemeral"}`
+	cases := []struct {
+		name, messages string
+		wantLast       string // substring the last message's content must contain; "" = unchanged
+		wantMarks      int    // 5-minute breakpoints in the forwarded messages
+		keep           string // substring the forwarded messages must still contain
+	}{
+		{"text block", `[{"role":"user","content":[{"type":"text","text":"hi"}]}]`, `"text":"hi"`, 1, ""},
+		{"string content", `[{"role":"user","content":"hi"}]`, `"text":"hi"`, 1, ""},
+		{"tool result after earlier turns",
+			`[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"tool_use","id":"t1","name":"x","input":{}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"r"}]}]`, `"type":"tool_result"`, 1, ""},
+		{"walks back past a thinking block",
+			`[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"thinking","thinking":"","signature":"s"}]}]`, `"text":"a"`, 1, ""},
+		{"already marked keeps its own marker", `[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]`, "", 0, `"ttl":"1h"`},
+		{"last free slot is used",
+			`[{"role":"user","content":[{"type":"text","text":"a",` + mark + `},{"type":"text","text":"b",` + mark + `},{"type":"text","text":"c"}]}]`, `"text":"c"`, 3, ""},
+		{"cache_control keys inside tool input are not breakpoints",
+			`[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"x","input":{"a":{"cache_control":1},"b":{"cache_control":2},"c":{"cache_control":3},"d":{"cache_control":4}}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"r"}]}]`, `"type":"tool_result"`, 1, ""},
+		{"markers on tools and inside a tool_result count",
+			`[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"x","input":{}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"r1",` + mark + `},{"type":"text","text":"r2",` + mark + `}]}]}]`, "", 2, ""},
+		{"no slot left",
+			`[{"role":"user","content":[{"type":"text","text":"a",` + mark + `},{"type":"text","text":"b",` + mark + `},{"type":"text","text":"c",` + mark + `},{"type":"text","text":"d"}]}]`, "", 3, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tools := ""
+			if strings.Contains(tc.messages, `"r1"`) {
+				tools = `"tools":[{"name":"x","input_schema":{"type":"object"},` + mark + `}],`
+			}
+			got := sendThroughGateway(t, `{"model":"m","stream":false,"max_tokens":16,"cache_control":{"type":"ephemeral"},`+tools+sys+`,"messages":`+tc.messages+`}`)
+			if _, ok := got["cache_control"]; ok {
+				t.Fatalf("top-level cache_control forwarded: %s", got["cache_control"])
+			}
+			if !bytes.Contains(got["system"], []byte(mark)) {
+				t.Fatalf("system breakpoint lost: %s", got["system"])
+			}
+			if n := bytes.Count(got["messages"], []byte(mark)); n != tc.wantMarks {
+				t.Fatalf("breakpoints in messages = %d, want %d: %s", n, tc.wantMarks, got["messages"])
+			}
+			if !bytes.Contains(got["messages"], []byte(tc.keep)) {
+				t.Fatalf("messages lost %s: %s", tc.keep, got["messages"])
+			}
+			if tc.wantLast == "" {
+				return
+			}
+			var msgs []map[string]json.RawMessage
+			var last []map[string]json.RawMessage
+			if json.Unmarshal(got["messages"], &msgs) != nil || json.Unmarshal(msgs[len(msgs)-1]["content"], &last) != nil {
+				t.Fatalf("last message content is not a block list: %s", got["messages"])
+			}
+			for i := len(last) - 1; i >= 0; i-- { // the gateway's marker is the last one
+				b := last[i]
+				enc, _ := json.Marshal(b)
+				if _, ok := b["cache_control"]; ok {
+					if !bytes.Contains(enc, []byte(tc.wantLast)) {
+						t.Fatalf("breakpoint on the wrong block: %s", enc)
+					}
+					return
+				}
+			}
+			t.Fatalf("no breakpoint on the last message: %s", got["messages"])
+		})
 	}
 }
 
